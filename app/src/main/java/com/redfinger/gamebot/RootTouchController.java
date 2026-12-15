@@ -54,6 +54,9 @@ public final class RootTouchController implements AutoCloseable {
     private static final long GESTURE_DURATION_MS = 70;
     private static final long GESTURE_INTERVAL_MS = 80;
     private static volatile boolean fastDisabled;
+    /** Debug-only: force the ADB-mode Accessibility gesture path even on root. */
+    private static volatile boolean forceGestureMode;
+    public static void setForceGestureMode(boolean value) { forceGestureMode = value; }
 
     public RootTouchController(PrivilegedShell shell, int logicalWidth, int logicalHeight) {
         this.shell = shell;
@@ -63,6 +66,20 @@ public final class RootTouchController implements AutoCloseable {
     }
 
     public synchronized String initialize() throws Exception {
+        if (shell.getMode() == PrivilegedShell.MODE_SHIZUKU) {
+            int uid = shell.getRemoteUid();
+            if (uid != 0) {
+                // ADB-only Shizuku (uid 2000) cannot write /dev/input/eventX.
+                // Do not even depend on getevent permissions: go straight to
+                // Accessibility gestures, which work with no root at all.
+                Log.i(TAG, "ADB-only Shizuku uid=" + uid + "，启用无障碍多点手势");
+                if (enableGestureMode()) {
+                    shellUsable = true;
+                    return "无障碍多点触控(ADB模式)";
+                }
+                Log.w(TAG, "无障碍手势不可用，继续尝试设备节点直写");
+            }
+        }
         String listing = run("getevent -lp");
         parseDevice(listing);
         // Open an interactive privileged shell for the sendevent fallback.
@@ -84,12 +101,18 @@ public final class RootTouchController implements AutoCloseable {
         if (!mode.startsWith("直写") && shell.getMode() == PrivilegedShell.MODE_SHIZUKU) {
             if (enableGestureMode()) mode = "无障碍多点触控(ADB模式)";
         }
+        if (!mode.startsWith("直写") && !mode.startsWith("无障碍")
+                && shell.getMode() == PrivilegedShell.MODE_SHIZUKU) {
+            throw new IllegalStateException(
+                    "ADB 模式触控不可用：请到系统设置→无障碍中手动开启“小埋”");
+        }
         return eventPath + " X[" + minX + "," + maxX + "] Y[" + minY + "," + maxY + "] slots=" + (maxSlot + 1)
                 + " 模式=" + mode;
     }
 
     /** Open the direct binary writer and self-test it with a harmless all-zero SYN event. */
     private String startFastWriter() {
+        if (forceGestureMode) return "sendevent(强制测试手势回退)";
         if (fastDisabled) return "sendevent(直写曾失败，已回退)";
         // Probe with a real sendevent: on ADB-only Shizuku the node may look
         // writable by mode bits but SELinux still denies opening input_device.

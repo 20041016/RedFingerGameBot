@@ -122,6 +122,16 @@ public class MainActivity extends Activity {
             }, "rfg-streamtest").start();
             return;
         }
+        if (intent.getBooleanExtra("debug_music_gesture", false)) {
+            // Debug-only: exercise the real music engine through the ADB gesture path.
+            RootTouchController.setForceGestureMode(true);
+            Intent service = new Intent(this, BotService.class);
+            service.setAction(BotService.ACTION_START_ENGINE);
+            service.putExtra(BotService.EXTRA_MODE, BotService.MODE_MUSIC);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(service); else startService(service);
+            moveTaskToBack(true);
+            return;
+        }
         if (intent.getBooleanExtra("debug_gesture_test", false)) {
             new Thread(() -> {
                 PrivilegedShell ps = new PrivilegedShell(this);
@@ -135,10 +145,16 @@ public class MainActivity extends Activity {
                     for (int i = 0; i < 24 && !VerificationAccessibilityService.isConnected(); i++) {
                         Thread.sleep(250);
                     }
+                    int gx = intent.getIntExtra("gesture_x", 230);
+                    int gy = intent.getIntExtra("gesture_y", 1200);
+                    boolean multi = intent.getBooleanExtra("gesture_multi", false);
+                    float[] xs = multi ? new float[]{230f, 1200f} : new float[]{gx};
+                    float[] ys = multi ? new float[]{1200f, 2000f} : new float[]{gy};
                     boolean ok = VerificationAccessibilityService.dispatchMultiTouch(
-                            new float[]{230f, 230f}, new float[]{1200f, 2000f}, 1440, 3200, 80);
+                            xs, ys, 1440, 3200, 80);
                     android.util.Log.i("RFG-GestureTest", "connected="
-                            + VerificationAccessibilityService.isConnected() + " dispatch=" + ok);
+                            + VerificationAccessibilityService.isConnected() + " dispatch=" + ok
+                            + " at=" + gx + "," + gy + " multi=" + multi);
                 } catch (Throwable t) {
                     android.util.Log.e("RFG-GestureTest", "FAIL", t);
                 } finally {
@@ -193,6 +209,14 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(service); else startService(service);
         // Leave the foreground so the OCR sees the game, not this activity.
         moveTaskToBack(true);
+    }
+
+    @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        if (getIntent() != null && getIntent().getBooleanExtra("debug_gesture_test", false)) {
+            android.util.Log.i("RFG-GestureTest", "touch action=" + event.getActionMasked()
+                    + " pointers=" + event.getPointerCount());
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     @Override protected void onResume() {
@@ -262,12 +286,12 @@ public class MainActivity extends Activity {
         root.addView(featureCard("01", "游戏挂机", "自动识别场景 · 战斗 · 寻敌",
                 "复用现有 OCR 游戏引擎", "启动游戏挂机", BotService.MODE_GAME), Ui.lp(-1, -2, dp(12)));
         root.addView(featureCard("02", "音游辅助", "六轨颜色识别 · 多点触控",
-                "需 Root 或已授权 Shizuku（触摸节点可写）", "启动音游辅助", BotService.MODE_MUSIC), Ui.lp(-1, -2, dp(12)));
+                "Root 直写；Shizuku ADB 模式自动用无障碍多点手势", "启动音游辅助", BotService.MODE_MUSIC), Ui.lp(-1, -2, dp(12)));
         root.addView(featureCard("03", "专辑补难度", "12 首 · 自动选难度 · 100% 判定",
                 "复用六轨打歌模块 · 需先记录两个固定坐标", "启动专辑脚本", BotService.MODE_ALBUM), Ui.lp(-1, -2, dp(12)));
 
         // ── Footer ──────────────────────────────────────────────
-        root.addView(Ui.text(this, "三个功能不能同时运行。无 Root 用户请先开启无线调试并授权 Shizuku；音游多点触控仍需要设备触摸节点对 shell 可写。",
+        root.addView(Ui.text(this, "三个功能不能同时运行。无 Root 用户请先授权 Shizuku；ADB 模式下音游会自动使用无障碍多点手势，需允许小埋开启无障碍服务。",
                 12, Ui.MUTED, false), Ui.lp(-1, -2, dp(24)));
         Button emailSettings = Ui.button(this, "邮箱提醒设置", false);
         root.addView(emailSettings, Ui.lp(-1, dp(48), dp(20)));

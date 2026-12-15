@@ -151,6 +151,16 @@ public final class PrivilegedShell {
 
     public int getMode() { return mode; }
 
+    /** UID of the Shizuku UserService (0 = root, 2000 = ADB shell). */
+    public int getRemoteUid() {
+        if (mode == MODE_ROOT) return 0;
+        if (mode == MODE_SHIZUKU && shellService != null) {
+            try { return shellService.getUid(); }
+            catch (Exception ignored) { return -1; }
+        }
+        return -1;
+    }
+
     /** Runs a command, returns combined output. Includes "exit=<code>" prefix. */
     public String exec(String command) throws Exception {
         if (mode == MODE_ROOT) {
