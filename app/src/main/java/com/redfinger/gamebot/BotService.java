@@ -53,6 +53,11 @@ public class BotService extends Service {
     private static final int NOTIFICATION_ID = 601;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService coordinateWorker = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "rfg-coordinate-connect");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private volatile boolean active = false;
     private volatile boolean engineTaskRunning = false;
@@ -188,6 +193,24 @@ public class BotService extends Service {
         if (!engineTaskRunning) finishClose();
     }
 
+    /**
+     * Lazily create and connect the privileged host. Coordinate recording can be
+     * opened before any engine has been started, so it must not assume host != null.
+     */
+    private synchronized RootHost ensureHost() throws Exception {
+        if (host == null) {
+            RootHost created = new RootHost(this, getCacheDir(), getExternalFilesDir("logs"));
+            created.setStopRequested(false);
+            created.setOverlayBoundsProvider(this::currentOverlayBounds);
+            int preferred = PrivilegedShell.rootAvailable(this)
+                    ? PrivilegedShell.MODE_ROOT : PrivilegedShell.MODE_SHIZUKU;
+            String channel = created.connect(preferred);
+            created.log("特权通道已连接：" + channel);
+            host = created;
+        }
+        return host;
+    }
+
     private void initializeAndLoop() {
         boolean failed = false;
         final boolean musicMode = MODE_MUSIC.equals(selectedMode);
@@ -196,14 +219,8 @@ public class BotService extends Service {
         String finalDiagnostic = null;
         try {
             if (!Python.isStarted()) Python.start(new AndroidPlatform(this));
-            host = new RootHost(this, getCacheDir(), getExternalFilesDir("logs"));
-            host.setStopRequested(false);
-            host.setOverlayBoundsProvider(this::currentOverlayBounds);
-            // Connect the best available privileged channel: ROOT first, then Shizuku.
-            int preferred = PrivilegedShell.rootAvailable(this)
-                    ? PrivilegedShell.MODE_ROOT : PrivilegedShell.MODE_SHIZUKU;
-            String channel = host.connect(preferred);
-            host.log("特权通道已连接：" + channel);
+            RootHost activeHost = ensureHost();
+            String channel = activeHost.getShellMode() == PrivilegedShell.MODE_ROOT ? "ROOT" : "SHIZUKU";
             if (MODE_GAME.equals(selectedMode)) {
                 try {
                     String a11y = host.enableVerificationAccessibilityWithRoot();
@@ -1270,29 +1287,55 @@ public class BotService extends Service {
             return;
         }
         if (coordinateCapture != null) coordinateCapture.close();
+        if (pendingCoordinateKey != null) {
+            updateStatus("正在记录", "上一个坐标还在等待触摸，请先完成或重新点一次");
+            return;
+        }
         pendingCoordinateKey = xKey;
-        updateStatus("等待触摸", "请在游戏画面点一下" + label + "，一次同时记录 X/Y");
-        coordinateCapture = host.newTouchCapture();
-        coordinateCapture.start(new RootTouchCapture.Callback() {
-            @Override public void onCaptured(int rawX, int rawY, int minX, int maxX, int minY, int maxY) {
-                int portraitX = scaleRaw(rawX, minX, maxX, 1440);
-                int portraitY = scaleRaw(rawY, minY, maxY, 3200);
-                // Reference space is landscape 1280x720; derive both axes from this one touch.
-                int landscapeX = scaleRaw(portraitY, 0, 3199, 1280);
-                int landscapeY = 719 - scaleRaw(portraitX, 0, 1439, 720);
+        updateStatus("正在连接", "正在准备特权通道，请稍候…");
+        coordinateWorker.execute(() -> {
+            RootTouchCapture capture;
+            try {
+                capture = ensureHost().newTouchCapture();
+            } catch (Exception e) {
                 main.post(() -> {
                     if (!xKey.equals(pendingCoordinateKey)) return;
-                    coordinateValues.put(xKey, landscapeX);
-                    coordinateValues.put(yKey, landscapeY);
-                    if (onUpdated != null) onUpdated.run();
                     pendingCoordinateKey = null;
-                    coordinateCapture = null;
-                    updateStatus("坐标已记录", label + "：X=" + landscapeX + "，Y=" + landscapeY + "；点击保存参数以持久化");
+                    updateStatus("记录失败", "特权通道未就绪：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
                 });
+                return;
             }
-            @Override public void onError(String message) {
-                main.post(() -> { if (xKey.equals(pendingCoordinateKey)) { pendingCoordinateKey=null; coordinateCapture=null; updateStatus("记录失败", message); } });
-            }
+            main.post(() -> {
+                if (!xKey.equals(pendingCoordinateKey)) return;
+                updateStatus("等待触摸", "请在游戏画面点一下" + label + "，一次同时记录 X/Y");
+                coordinateCapture = capture;
+                capture.start(new RootTouchCapture.Callback() {
+                    @Override public void onCaptured(int rawX, int rawY, int minX, int maxX, int minY, int maxY) {
+                        int portraitX = scaleRaw(rawX, minX, maxX, 1440);
+                        int portraitY = scaleRaw(rawY, minY, maxY, 3200);
+                        // Reference space is landscape 1280x720; derive both axes from this one touch.
+                        int landscapeX = scaleRaw(portraitY, 0, 3199, 1280);
+                        int landscapeY = 719 - scaleRaw(portraitX, 0, 1439, 720);
+                        main.post(() -> {
+                            if (!xKey.equals(pendingCoordinateKey)) return;
+                            coordinateValues.put(xKey, landscapeX);
+                            coordinateValues.put(yKey, landscapeY);
+                            if (onUpdated != null) onUpdated.run();
+                            pendingCoordinateKey = null;
+                            coordinateCapture = null;
+                            updateStatus("坐标已记录", label + "：X=" + landscapeX + "，Y=" + landscapeY + "；点击保存参数以持久化");
+                        });
+                    }
+                    @Override public void onError(String message) {
+                        main.post(() -> {
+                            if (!xKey.equals(pendingCoordinateKey)) return;
+                            pendingCoordinateKey = null;
+                            coordinateCapture = null;
+                            updateStatus("记录失败", message);
+                        });
+                    }
+                });
+            });
         });
     }
 
@@ -1302,35 +1345,61 @@ public class BotService extends Service {
             return;
         }
         if (coordinateCapture != null) coordinateCapture.close();
+        if (pendingCoordinateKey != null) {
+            updateStatus("正在记录", "上一个坐标还在等待触摸，请先完成或重新点一次");
+            return;
+        }
         pendingCoordinateKey = key;
-        updateStatus("等待触摸", "请在游戏画面点一下，正在记录" + label);
-        coordinateCapture = host.newTouchCapture();
-        coordinateCapture.start(new RootTouchCapture.Callback() {
-            @Override public void onCaptured(int rawX, int rawY, int minX, int maxX, int minY, int maxY) {
-                int portraitX = scaleRaw(rawX, minX, maxX, 1440);
-                int portraitY = scaleRaw(rawY, minY, maxY, 3200);
-                final int value;
-                if (GAME_COORD_KEYS.length > 0 && java.util.Arrays.asList(GAME_COORD_KEYS).contains(key)) {
-                    // GameBot uses landscape 1280x720 reference coordinates.
-                    int landscapeX = scaleRaw(portraitY, 0, 3199, 1280);
-                    int landscapeY = 719 - scaleRaw(portraitX, 0, 1439, 720);
-                    value = key.endsWith("_x") ? landscapeX : landscapeY;
-                } else if (key.startsWith("lane_")) value = portraitY;
-                else if ("detect_y".equals(key)) value = Math.max(0, Math.min(1439, 1440 - portraitX));
-                else if ("touch_x".equals(key)) value = portraitX;
-                else value = portraitY;
+        updateStatus("正在连接", "正在准备特权通道，请稍候…");
+        coordinateWorker.execute(() -> {
+            RootTouchCapture capture;
+            try {
+                capture = ensureHost().newTouchCapture();
+            } catch (Exception e) {
                 main.post(() -> {
                     if (!key.equals(pendingCoordinateKey)) return;
-                    coordinateValues.put(key, value);
-                    refreshCoordinateValues();
                     pendingCoordinateKey = null;
-                    coordinateCapture = null;
-                    updateStatus("坐标已记录", label + " = " + value + "；点击保存参数以持久化");
+                    updateStatus("记录失败", "特权通道未就绪：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
                 });
+                return;
             }
-            @Override public void onError(String message) {
-                main.post(() -> { if (key.equals(pendingCoordinateKey)) { pendingCoordinateKey=null; coordinateCapture=null; updateStatus("记录失败", message); } });
-            }
+            main.post(() -> {
+                if (!key.equals(pendingCoordinateKey)) return;
+                updateStatus("等待触摸", "请在游戏画面点一下，正在记录" + label);
+                coordinateCapture = capture;
+                capture.start(new RootTouchCapture.Callback() {
+                    @Override public void onCaptured(int rawX, int rawY, int minX, int maxX, int minY, int maxY) {
+                        int portraitX = scaleRaw(rawX, minX, maxX, 1440);
+                        int portraitY = scaleRaw(rawY, minY, maxY, 3200);
+                        final int value;
+                        if (GAME_COORD_KEYS.length > 0 && java.util.Arrays.asList(GAME_COORD_KEYS).contains(key)) {
+                            // GameBot uses landscape 1280x720 reference coordinates.
+                            int landscapeX = scaleRaw(portraitY, 0, 3199, 1280);
+                            int landscapeY = 719 - scaleRaw(portraitX, 0, 1439, 720);
+                            value = key.endsWith("_x") ? landscapeX : landscapeY;
+                        } else if (key.startsWith("lane_")) value = portraitY;
+                        else if ("detect_y".equals(key)) value = Math.max(0, Math.min(1439, 1440 - portraitX));
+                        else if ("touch_x".equals(key)) value = portraitX;
+                        else value = portraitY;
+                        main.post(() -> {
+                            if (!key.equals(pendingCoordinateKey)) return;
+                            coordinateValues.put(key, value);
+                            refreshCoordinateValues();
+                            pendingCoordinateKey = null;
+                            coordinateCapture = null;
+                            updateStatus("坐标已记录", label + " = " + value + "；点击保存参数以持久化");
+                        });
+                    }
+                    @Override public void onError(String message) {
+                        main.post(() -> {
+                            if (!key.equals(pendingCoordinateKey)) return;
+                            pendingCoordinateKey = null;
+                            coordinateCapture = null;
+                            updateStatus("记录失败", message);
+                        });
+                    }
+                });
+            });
         });
     }
 
