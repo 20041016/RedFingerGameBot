@@ -23,14 +23,14 @@ final class RootScreenCapture implements AutoCloseable {
     private static final int BYTES_PER_PIXEL = 3;
     private static final long MAX_FRAME_BYTES = 16L * 1024L * 1024L;
 
-    private final String suPath;
-    private Process process;
+    private final PrivilegedShell shell;
+    private InputStream rawStream;
     private BufferedInputStream stdout;
     private volatile String stderrTail = "";
     private byte[] frameBuffer;          // reused for every frame: no 1+ MB allocation (and GC) per frame
     private RawFrame frameHolder;
 
-    RootScreenCapture(String suPath) { this.suPath = suPath; }
+    RootScreenCapture(PrivilegedShell shell) { this.shell = shell; }
 
     synchronized RawFrame captureRaw() throws Exception {
         ensureStream();
@@ -45,35 +45,15 @@ final class RootScreenCapture implements AutoCloseable {
     }
 
     private void ensureStream() throws Exception {
-        if (process != null) {
-            try { process.exitValue(); }
-            catch (IllegalThreadStateException alive) { return; }
-            String detail = stderrTail;
-            close();
-            throw new IllegalStateException("Root screenrecord 原始帧流已退出：" + detail);
-        }
+        if (stdout != null) return;  // stream already open and alive
         // AOSP screenrecord supports raw-frames output to '-' (stdout). In this
         // mode FrameOutput writes packed RGB888 pixels without a per-frame header.
         String command = "exec screenrecord --output-format=raw-frames --size "
                 + STREAM_WIDTH + "x" + STREAM_HEIGHT + " --time-limit 0 -";
-        process = new ProcessBuilder(suPath, "-c", command).redirectErrorStream(false).start();
-        stdout = new BufferedInputStream(process.getInputStream(), 512 * 1024);
-        Process p = process;
-        Thread drain = new Thread(() -> {
-            StringBuilder tail = new StringBuilder();
-            try (InputStream err = p.getErrorStream()) {
-                byte[] buf = new byte[1024];
-                int n;
-                while ((n = err.read(buf)) >= 0) {
-                    if (n == 0) continue;
-                    tail.append(new String(buf, 0, n, StandardCharsets.UTF_8));
-                    if (tail.length() > 3000) tail.delete(0, tail.length() - 3000);
-                    stderrTail = tail.toString();
-                }
-            } catch (Exception e) { Log.d(TAG, "screenrecord stderr ended", e); }
-        }, "rfg-screenrecord-stderr");
-        drain.setDaemon(true);
-        drain.start();
+        rawStream = shell.openReadStream(command);
+        if (rawStream == null)
+            throw new IllegalStateException("无法启动 screenrecord 原始帧流");
+        stdout = new BufferedInputStream(rawStream, 512 * 1024);
         Log.i(TAG, "Started persistent raw RGB screen stream: " + STREAM_WIDTH + "x" + STREAM_HEIGHT);
     }
 
@@ -88,12 +68,10 @@ final class RootScreenCapture implements AutoCloseable {
     }
 
     @Override public synchronized void close() {
-        if (process != null) {
-            process.destroy();
-            try { if (stdout != null) stdout.close(); } catch (Exception ignored) { }
-        }
-        process = null;
+        try { if (stdout != null) stdout.close(); } catch (Exception ignored) { }
+        try { if (rawStream != null) rawStream.close(); } catch (Exception ignored) { }
         stdout = null;
+        rawStream = null;
     }
 
     static final class RawFrame {

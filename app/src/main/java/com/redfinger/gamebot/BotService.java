@@ -164,10 +164,10 @@ public class BotService extends Service {
         active = true;
         engineTaskRunning = true;
         updateStatus("正在初始化", MODE_MUSIC.equals(selectedMode)
-                ? "申请 Root 并初始化六轨颜色检测与多点触控"
+                ? "连接特权通道并初始化六轨颜色检测与多点触控"
                 : (MODE_ALBUM.equals(selectedMode)
-                        ? "申请 Root 并初始化专辑识别与六轨打歌模块"
-                        : "申请 Root 并初始化中文 OCR"));
+                        ? "连接特权通道并初始化专辑识别与六轨打歌模块"
+                        : "连接特权通道并初始化中文 OCR"));
         worker.execute(this::initializeAndLoop);
     }
 
@@ -199,8 +199,11 @@ public class BotService extends Service {
             host = new RootHost(this, getCacheDir(), getExternalFilesDir("logs"));
             host.setStopRequested(false);
             host.setOverlayBoundsProvider(this::currentOverlayBounds);
-            String rootInfo = host.checkRoot();
-            host.log("Root 授权成功：" + rootInfo);
+            // Connect the best available privileged channel: ROOT first, then Shizuku.
+            int preferred = PrivilegedShell.rootAvailable(this)
+                    ? PrivilegedShell.MODE_ROOT : PrivilegedShell.MODE_SHIZUKU;
+            String channel = host.connect(preferred);
+            host.log("特权通道已连接：" + channel);
             if (MODE_GAME.equals(selectedMode)) {
                 try {
                     String a11y = host.enableVerificationAccessibilityWithRoot();
@@ -210,7 +213,7 @@ public class BotService extends Service {
                     updateStatus("无障碍自动启用失败", accessibilityError.getMessage());
                 }
             }
-            updateStatus("Root 已授权", albumMode ? "正在初始化中文 OCR 与六轨打歌模块"
+            updateStatus(channel + " 已就绪", albumMode ? "正在初始化中文 OCR 与六轨打歌模块"
                     : (musicMode ? "正在检测触摸设备与六轨采样点" : "正在初始化中文 OCR"));
 
             String moduleName = albumMode ? "python.album_bot"

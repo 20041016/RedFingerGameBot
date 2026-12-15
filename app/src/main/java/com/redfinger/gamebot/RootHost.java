@@ -38,7 +38,7 @@ public class RootHost {
             TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
     private final File screenshotFile;
     private final File logDirectory;
-    private final String suPath;
+    private final PrivilegedShell shell;
     private final SharedPreferences preferences;
     private final SharedPreferences gamePreferences;
     private final SharedPreferences albumPreferences;
@@ -61,7 +61,7 @@ public class RootHost {
         screenshotFile = new File(cacheDir, "rfgb_frame.png");
         logDirectory = externalLogDirectory != null
                 ? externalLogDirectory : new File(cacheDir, "logs");
-        suPath = resolveSuPath();
+        shell = new PrivilegedShell(context);
         preferences = context.getSharedPreferences("music_coordinates", Context.MODE_PRIVATE);
         gamePreferences = context.getSharedPreferences("game_coordinates", Context.MODE_PRIVATE);
         albumPreferences = context.getSharedPreferences("album_config", Context.MODE_PRIVATE);
@@ -509,7 +509,7 @@ public class RootHost {
     /** Capture raw RGBA bytes through a persistent Root shell and sample six pixels with native OpenCV. */
     public synchronized Map<String, Object> captureBlueValues(int[] xs, int y) throws Exception {
         long captureStart = android.os.SystemClock.elapsedRealtimeNanos();
-        if (screenCapture == null) screenCapture = new RootScreenCapture(suPath);
+        if (screenCapture == null) screenCapture = new RootScreenCapture(shell);
         RootScreenCapture.RawFrame frame = screenCapture.captureRaw();
         long captureMs = (android.os.SystemClock.elapsedRealtimeNanos() - captureStart) / 1_000_000L;
         // The stream is downscaled (see RootScreenCapture.STREAM_SCALE); scale the
@@ -545,7 +545,7 @@ public class RootHost {
     /** Initialize raw Root multitouch. Logical touch coordinates use portrait screen dimensions. */
     public synchronized String initializeMultiTouch(int logicalWidth, int logicalHeight) throws Exception {
         if (touchController != null) touchController.close();
-        touchController = new RootTouchController(suPath, logicalWidth, logicalHeight);
+        touchController = new RootTouchController(shell, logicalWidth, logicalHeight);
         try { return touchController.initialize(); }
         catch (Exception e) { touchController.close(); touchController = null; throw e; }
     }
@@ -588,20 +588,25 @@ public class RootHost {
         openCvFrameProcessor.release();
         if (enemyDetector != null) { enemyDetector.close(); enemyDetector = null; }
         recognizer.close();
+        shell.close();
         //noinspection ResultOfMethodCallIgnored
         screenshotFile.delete();
     }
 
+    /** Connect the privileged channel. Must be called before any capture/tap/touch. */
+    public String connect(int preferredMode) throws Exception {
+        int mode = shell.connect(preferredMode);
+        return mode == PrivilegedShell.MODE_ROOT ? "ROOT" : "SHIZUKU";
+    }
+
+    public int getShellMode() { return shell.getMode(); }
+
     private String runRoot(String command) throws Exception {
-        Process process = new ProcessBuilder(suPath, "-c", command)
-                .redirectErrorStream(true).start();
-        byte[] output = readAll(process.getInputStream());
-        int code = process.waitFor();
-        String result = new String(output, "UTF-8");
-        if (code != 0) {
-            throw new IllegalStateException("Root 命令失败(" + code + "): " + result);
-        }
-        return result;
+        String result = shell.execChecked(command);
+        // execChecked output starts with "exit=0\n"; strip that prefix for callers
+        // that historically received only the command's own stdout.
+        int nl = result.indexOf('\n');
+        return nl >= 0 ? result.substring(nl + 1) : "";
     }
 
     private static byte[] readAll(InputStream in) throws Exception {

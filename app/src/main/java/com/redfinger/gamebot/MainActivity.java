@@ -13,12 +13,23 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import rikka.shizuku.Shizuku;
+
 public class MainActivity extends Activity {
     private static final int REQ_OVERLAY = 701;
+    private static final int REQ_SHIZUKU = 702;
     private LinearLayout root;
     private TextView overlayValue;
     private View overlayDot;
+    private TextView permissionStatus;
     private Button permissionButton;
+
+    private final Shizuku.OnRequestPermissionResultListener shizukuPermListener =
+            (requestCode, grantResult) -> {
+                if (requestCode == REQ_SHIZUKU) {
+                    runOnUiThread(this::updatePermissionStatus);
+                }
+            };
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -43,6 +54,51 @@ public class MainActivity extends Activity {
         boolean debuggable = (getApplicationInfo().flags
                 & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         if (!debuggable || intent == null) return;
+        if (intent.getBooleanExtra("debug_shell_test", false)) {
+            new Thread(() -> {
+                PrivilegedShell ps = new PrivilegedShell(this);
+                try {
+                    int mode = ps.connect(PrivilegedShell.MODE_SHIZUKU);
+                    android.util.Log.i("RFG-ShellTest", "mode=" + mode);
+                    android.util.Log.i("RFG-ShellTest", "uid=" + ps.exec("id"));
+                    android.util.Log.i("RFG-ShellTest", "screencap=" + ps.exec(
+                            "screencap -p /data/local/tmp/rfg_shizuku_test.png && echo OK"));
+                    android.util.Log.i("RFG-ShellTest", "input=" + ps.exec("input keyevent 4"));
+                } catch (Throwable t) {
+                    android.util.Log.e("RFG-ShellTest", "FAIL", t);
+                } finally {
+                    ps.close();
+                }
+            }, "rfg-shelltest").start();
+            return;
+        }
+        if (intent.getBooleanExtra("debug_touch_test", false)) {
+            new Thread(() -> {
+                PrivilegedShell ps = new PrivilegedShell(this);
+                RootTouchController tc = null;
+                try {
+                    ps.connect(PrivilegedShell.MODE_SHIZUKU);
+                    tc = new RootTouchController(ps, 1440, 3200);
+                    String info = tc.initialize();
+                    android.util.Log.i("RFG-TouchTest", "init=" + info);
+                    int[] states = {1, 1, 0, 0, 0, 0};
+                    int[] xs = {300, 700, 0, 0, 0, 0};
+                    int[] ys = {2000, 2000, 0, 0, 0, 0};
+                    long ms = tc.updateTouches(states, xs, ys);
+                    android.util.Log.i("RFG-TouchTest", "down6 writeMs=" + ms);
+                    Thread.sleep(300);
+                    int[] off = {0, 0, 0, 0, 0, 0};
+                    tc.updateTouches(off, xs, ys);
+                    android.util.Log.i("RFG-TouchTest", "up6 OK");
+                } catch (Throwable t) {
+                    android.util.Log.e("RFG-TouchTest", "FAIL", t);
+                } finally {
+                    if (tc != null) tc.close();
+                    ps.close();
+                }
+            }, "rfg-touchtest").start();
+            return;
+        }
         if (intent.hasExtra("debug_tap_x") && intent.hasExtra("debug_tap_y")) {
             final int x = intent.getIntExtra("debug_tap_x", 0);
             final int y = intent.getIntExtra("debug_tap_y", 0);
@@ -65,7 +121,13 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        try { Shizuku.addRequestPermissionResultListener(shizukuPermListener); } catch (Throwable ignored) {}
         if (overlayValue != null) updatePermissionStatus();
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        try { Shizuku.removeRequestPermissionResultListener(shizukuPermListener); } catch (Throwable ignored) {}
     }
 
     private void buildHome() {
@@ -103,28 +165,33 @@ public class MainActivity extends Activity {
 
         env.addView(Ui.divider(this), Ui.lp(-1, Ui.hairline(this), dp(14)));
 
-        LinearLayout rootRow = new LinearLayout(this);
-        rootRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams rootNameLp = Ui.lp(0, -2); rootNameLp.weight = 1f;
-        rootRow.addView(Ui.text(this, "Root 权限", 14, Ui.INK, false), rootNameLp);
-        rootRow.addView(Ui.text(this, "启动功能时由 Root 管理器确认", 13, Ui.MUTED, false));
-        env.addView(rootRow, Ui.lp(-1, -2, dp(14)));
+        LinearLayout privilegedRow = new LinearLayout(this);
+        privilegedRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams privilegedNameLp = Ui.lp(0, -2); privilegedNameLp.weight = 1f;
+        privilegedRow.addView(Ui.text(this, "特权通道", 14, Ui.INK, false), privilegedNameLp);
+        permissionStatus = Ui.text(this, "检查中", 12, Ui.MUTED, false);
+        privilegedRow.addView(permissionStatus);
+        env.addView(privilegedRow, Ui.lp(-1, -2, dp(14)));
 
         permissionButton = Ui.button(this, "授予悬浮窗权限", false);
         env.addView(permissionButton, Ui.lp(-1, dp(46), dp(18)));
         permissionButton.setOnClickListener(v -> requestOverlayPermission());
 
+        Button shizukuButton = Ui.button(this, "授权 Shizuku（无 Root 用户）", false);
+        env.addView(shizukuButton, Ui.lp(-1, dp(46), dp(8)));
+        shizukuButton.setOnClickListener(v -> onShizukuButton());
+
         // ── Features ────────────────────────────────────────────
         root.addView(Ui.label(this, "功能", Ui.MUTED), Ui.lp(-2, -2, dp(36)));
         root.addView(featureCard("01", "游戏挂机", "自动识别场景 · 战斗 · 寻敌",
                 "复用现有 OCR 游戏引擎", "启动游戏挂机", BotService.MODE_GAME), Ui.lp(-1, -2, dp(12)));
-        root.addView(featureCard("02", "音游辅助", "六轨颜色识别 · Root 多点触控",
-                "需要兼容 Type-B 触摸设备", "启动音游辅助", BotService.MODE_MUSIC), Ui.lp(-1, -2, dp(12)));
+        root.addView(featureCard("02", "音游辅助", "六轨颜色识别 · 多点触控",
+                "需 Root 或已授权 Shizuku（触摸节点可写）", "启动音游辅助", BotService.MODE_MUSIC), Ui.lp(-1, -2, dp(12)));
         root.addView(featureCard("03", "专辑补难度", "12 首 · 自动选难度 · 100% 判定",
                 "复用六轨打歌模块 · 需先记录两个固定坐标", "启动专辑脚本", BotService.MODE_ALBUM), Ui.lp(-1, -2, dp(12)));
 
         // ── Footer ──────────────────────────────────────────────
-        root.addView(Ui.text(this, "三个功能不能同时运行。切换功能时会先停止当前任务并释放触点。音游多点触控需要按设备触摸驱动适配。",
+        root.addView(Ui.text(this, "三个功能不能同时运行。无 Root 用户请先开启无线调试并授权 Shizuku；音游多点触控仍需要设备触摸节点对 shell 可写。",
                 12, Ui.MUTED, false), Ui.lp(-1, -2, dp(24)));
         Button emailSettings = Ui.button(this, "邮箱提醒设置", false);
         root.addView(emailSettings, Ui.lp(-1, dp(48), dp(20)));
@@ -167,6 +234,45 @@ public class MainActivity extends Activity {
         overlayValue.setTextColor(color);
         overlayDot.setBackground(Ui.oval(color));
         permissionButton.setVisibility(overlay ? View.GONE : View.VISIBLE);
+        if (permissionStatus == null) return;
+
+        boolean rooted = PrivilegedShell.rootAvailable(this);
+        String shizuku;
+        try {
+            if (!PrivilegedShell.shizukuAvailable()) {
+                shizuku = "未就绪";
+            } else {
+                int uid = Shizuku.getUid();
+                shizuku = "已授权（" + (uid == 0 ? "Root 模式" : "ADB/Shell 模式") + "）";
+            }
+        } catch (Throwable ignored) {
+            shizuku = "未就绪";
+        }
+        permissionStatus.setText("Root " + (rooted ? "可用" : "不可用") + " · Shizuku " + shizuku);
+        permissionStatus.setTextColor(rooted || !shizuku.startsWith("未") ? Ui.OK : Ui.WARN);
+    }
+
+    private void onShizukuButton() {
+        try {
+            if (Shizuku.isPreV11() || !Shizuku.pingBinder()) {
+                Intent intent = new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://shizuku.rikka.app/download/"));
+                try { startActivity(intent); }
+                catch (Throwable ignored) {
+                    android.widget.Toast.makeText(this, "请先安装 Shizuku 并在开发者选项开启无线调试",
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+                return;
+            }
+            if (!PrivilegedShell.ensureShizukuPermission(REQ_SHIZUKU)) {
+                android.widget.Toast.makeText(this, "请在弹出的对话框中允许本应用的 Shizuku 授权",
+                        android.widget.Toast.LENGTH_SHORT).show();
+            }
+            updatePermissionStatus();
+        } catch (Throwable t) {
+            android.widget.Toast.makeText(this, "Shizuku 授权失败：" + t.getMessage(),
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     private void requestOverlayPermission() {

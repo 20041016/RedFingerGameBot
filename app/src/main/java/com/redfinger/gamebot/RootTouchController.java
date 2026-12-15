@@ -3,6 +3,7 @@ package com.redfinger.gamebot;
 import android.util.Log;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
@@ -12,12 +13,15 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Root-only type-B multitouch injector. Device support must be verified per handset.
+ * Type-B multitouch injector. Works with either privileged channel:
+ *  - ROOT: persistent `su` shell drives sendevent / binary `cat > /dev/input/eventX`.
+ *  - SHIZUKU: the same commands run in Shizuku's shell process; requires that the
+ *    touch event node is writable by shell (some devices expose it as 0666).
  *
- * Fast path (default): a persistent root "cat > /dev/input/eventX" process receives ready-made binary
- * input_event structs, so a whole press/release is ONE write() that the kernel applies at once - the same
- * idea as Auto.js' RootAutomator. The old text "sendevent" path forked one process per event (5-15 per
- * press), which made every touch land a noticeable beat late; it stays as an automatic fallback.
+ * Fast path (default): a persistent `cat > /dev/input/eventX` process receives
+ * ready-made binary input_event structs, so a whole press/release is ONE write()
+ * the kernel applies at once (same idea as Auto.js RootAutomator). The text
+ * `sendevent` path is the automatic fallback.
  */
 public final class RootTouchController implements AutoCloseable {
     private static final String TAG = "RFG-Touch";
@@ -27,28 +31,27 @@ public final class RootTouchController implements AutoCloseable {
     private static final int ABS_MT_POSITION_X = 0x35, ABS_MT_POSITION_Y = 0x36;
     private static final int ABS_MT_TRACKING_ID = 0x39;
     private static final Pattern DEVICE = Pattern.compile("add device \\d+: (\\S+)");
-    // getevent -lp output varies by Android build: some print numeric codes (0035),
-    // others print symbolic names (ABS_MT_POSITION_X). Accept both formats.
     private static final Pattern ABS_LINE = Pattern.compile(
             "(0035|0036|002f|0039|ABS_MT_POSITION_X|ABS_MT_POSITION_Y|ABS_MT_SLOT|ABS_MT_TRACKING_ID)\\s*:\\s*value\\s+(-?\\d+),\\s*min\\s+(-?\\d+),\\s*max\\s+(-?\\d+)",
             Pattern.CASE_INSENSITIVE);
 
-    private final String suPath;
+    private final PrivilegedShell shell;
     private final int logicalWidth, logicalHeight;
     private String eventPath;
     private int minX, maxX, minY, maxY, maxSlot = 9;
-    private Process shell;
+    private Process shellProcess;          // ROOT only: interactive su shell
     private OutputStream shellIn;
+    private boolean shellUsable;
     private int nextTrackingId = 100;
     private final int[] trackingIds = new int[10];
     private final int[] pendingTrackingIds = new int[10];
-    private Process fastProcess;
     private OutputStream fastOut;
-    private int eventSize = 24;                       // sizeof(struct input_event): 24 on 64-bit, 16 on 32-bit
-    private static volatile boolean fastDisabled;     // set after a runtime failure of the fast path
+    private boolean fastAlive;
+    private int eventSize = 24;
+    private static volatile boolean fastDisabled;
 
-    public RootTouchController(String suPath, int logicalWidth, int logicalHeight) {
-        this.suPath = suPath;
+    public RootTouchController(PrivilegedShell shell, int logicalWidth, int logicalHeight) {
+        this.shell = shell;
         this.logicalWidth = logicalWidth;
         this.logicalHeight = logicalHeight;
         for (int i = 0; i < trackingIds.length; i++) trackingIds[i] = -1;
@@ -57,64 +60,53 @@ public final class RootTouchController implements AutoCloseable {
     public synchronized String initialize() throws Exception {
         String listing = run("getevent -lp");
         parseDevice(listing);
-        shell = new ProcessBuilder(suPath).redirectErrorStream(true).start();
-        shellIn = shell.getOutputStream();
-        // Drain shell output so a rejected sendevent cannot fill the pipe.
-        Thread drain = new Thread(() -> {
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(shell.getInputStream()))) {
-                while (r.readLine() != null) { /* drain */ }
-            } catch (Exception ignored) {}
-        }, "rfg-root-touch-output");
-        drain.setDaemon(true);
-        drain.start();
-        write("id");
+        // Open an interactive privileged shell for the sendevent fallback.
+        if (shell.getMode() == PrivilegedShell.MODE_ROOT) {
+            shellProcess = shell.newShellProcess();
+            shellIn = shellProcess.getOutputStream();
+            Thread drain = new Thread(() -> {
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(shellProcess.getInputStream()))) {
+                    while (r.readLine() != null) { /* drain */ }
+                } catch (Exception ignored) {}
+            }, "rfg-root-touch-output");
+            drain.setDaemon(true);
+            drain.start();
+        } else {
+            shellIn = shell.openWriteStream("exec sh");
+        }
+        shellUsable = true;
         String mode = startFastWriter();
         return eventPath + " X[" + minX + "," + maxX + "] Y[" + minY + "," + maxY + "] slots=" + (maxSlot + 1)
                 + " 模式=" + mode;
     }
 
-    /** Opens the direct binary writer and self-tests it with a harmless all-zero SYN event. */
+    /** Open the direct binary writer and self-test it with a harmless all-zero SYN event. */
     private String startFastWriter() {
         if (fastDisabled) return "sendevent(直写曾失败，已回退)";
+        // Pre-check: in shell mode the event node must be writable (many devices
+        // ship it as root:input 0660, which shell cannot open).
+        try {
+            String writable = run("[ -w " + eventPath + " ] && echo YES || echo NO").trim();
+            if (!writable.contains("YES")) return "sendevent(设备节点 shell 不可写)";
+        } catch (Exception ignored) { /* ROOT always writable; continue to self-test */ }
         boolean first64 = false;
         try { first64 = run("getprop ro.product.cpu.abilist64").trim().length() > 0; }
         catch (Exception ignored) {}
         int[] sizes = first64 ? new int[]{24, 16} : new int[]{16, 24};
         for (int size : sizes) {
-            Process p = null;
             try {
-                p = new ProcessBuilder(suPath, "-c", "exec cat > " + eventPath).redirectErrorStream(true).start();
-                final Process drained = p;
-                Thread drain = new Thread(() -> {
-                    try (java.io.InputStream in = drained.getInputStream()) {
-                        byte[] buf = new byte[256];
-                        while (in.read(buf) >= 0) { /* discard cat's messages */ }
-                    } catch (Exception ignored) {}
-                }, "rfg-root-touch-fast-output");
-                drain.setDaemon(true);
-                drain.start();
-                OutputStream out = p.getOutputStream();
+                OutputStream out = shell.openWriteStream("exec cat > " + eventPath);
                 out.write(new byte[size]);          // zero struct == EV_SYN / SYN_REPORT / 0
                 out.flush();
-                Thread.sleep(150);
-                if (isAlive(p)) {
-                    fastProcess = p;
-                    fastOut = out;
-                    eventSize = size;
-                    return "直写" + size + "B";
-                }
-                p.destroy();                         // wrong struct size or no permission
+                fastOut = out;
+                fastAlive = true;
+                eventSize = size;
+                return "直写" + size + "B";
             } catch (Exception e) {
                 Log.w(TAG, "直写触控自检失败(size=" + size + ")", e);
-                if (p != null) p.destroy();
             }
         }
         return "sendevent(直写不可用)";
-    }
-
-    private static boolean isAlive(Process p) {
-        try { p.exitValue(); return false; }
-        catch (IllegalThreadStateException stillRunning) { return true; }
     }
 
     /** One SYN-terminated group of events, encoded for whichever writer is active. */
@@ -125,7 +117,7 @@ public final class RootTouchController implements AutoCloseable {
 
         void add(int type, int code, int value) {
             if (bin != null) {
-                bin.position(bin.position() + eventSize - 8);   // zeroed struct timeval (kernel ignores it)
+                bin.position(bin.position() + eventSize - 8);
                 bin.putShort((short) type);
                 bin.putShort((short) code);
                 bin.putInt(value);
@@ -168,7 +160,7 @@ public final class RootTouchController implements AutoCloseable {
         }
         String preview = listing == null ? "(getevent 无输出)" : listing.trim();
         if (preview.length() > 1800) preview = preview.substring(0, 1800) + "\n...(已截断)";
-        throw new IllegalStateException("未找到支持 Type-B 多点触控的设备节点。\n已尝试解析 getevent -lp，但当前格式或能力字段未匹配。\n输出片段：\n" + preview);
+        throw new IllegalStateException("未找到支持 Type-B 多点触控的设备节点。\n输出片段：\n" + preview);
     }
 
     public synchronized void down(int x, int y, int pointerId) throws Exception {
@@ -200,7 +192,6 @@ public final class RootTouchController implements AutoCloseable {
         appendAbs(batch, ABS_MT_SLOT, pointerId);
         appendAbs(batch, ABS_MT_TRACKING_ID, -1);
         if (activeCount() == 1) {
-            // Global touch state is cleared only when the final finger is released.
             appendKey(batch, BTN_TOUCH, 0);
             appendKey(batch, BTN_TOOL_FINGER, 0);
         }
@@ -209,10 +200,6 @@ public final class RootTouchController implements AutoCloseable {
         trackingIds[pointerId] = -1;
     }
 
-    /** Apply all six lane states in one sendevent batch and one SYN_REPORT.
-     * Coordinates are supplied by the existing MusicBot and are not modified here.
-     * states[i] is 1 for down and 0 for up.
-     */
     public synchronized long updateTouches(int[] states, int[] xs, int[] ys) throws Exception {
         if (states == null || xs == null || ys == null ||
                 states.length != xs.length || states.length != ys.length || states.length > 6) {
@@ -231,7 +218,6 @@ public final class RootTouchController implements AutoCloseable {
             boolean active = trackingIds[i] >= 0;
             if (states[i] == 1) after++;
             if (states[i] == 1 && !active) {
-                // Allocate IDs only for contacts transitioning from up to down.
                 int id = nextTrackingId;
                 nextTrackingId = nextTrackingId >= 65535 ? 1 : nextTrackingId + 1;
                 pendingTrackingIds[i] = id;
@@ -273,7 +259,7 @@ public final class RootTouchController implements AutoCloseable {
     }
 
     public synchronized void releaseAll() {
-        if (shell == null || shellIn == null) return;
+        if (shellIn == null) return;
         boolean hadTouches = activeCount() > 0;
         try {
             Batch batch = new Batch();
@@ -307,30 +293,27 @@ public final class RootTouchController implements AutoCloseable {
     }
 
     private void ensureReady(int pointerId) {
-        if (shell == null || !shellAlive()) throw new IllegalStateException("Root 多点触控会话未初始化或已退出");
-        if (fastOut != null && !isAlive(fastProcess)) {
+        if (!shellUsable || shellIn == null) throw new IllegalStateException("多点触控会话未初始化或已退出");
+        if (fastOut != null && !fastAlive) {
             fastDisabled = true;
-            throw new IllegalStateException("Root 直写触控进程已退出，下次启动将回退到 sendevent");
+            throw new IllegalStateException("直写触控进程已退出，下次启动将回退到 sendevent");
         }
         if (pointerId < 0 || pointerId > maxSlot || pointerId >= trackingIds.length)
             throw new IllegalArgumentException("触点 ID 超出设备支持范围：" + pointerId);
     }
 
-    private boolean shellAlive() {
-        try { shell.exitValue(); return false; }
-        catch (IllegalThreadStateException stillRunning) { return true; }
-    }
-
     private void appendAbs(Batch batch, int code, int value) { batch.add(EV_ABS, code, value); }
     private void appendKey(Batch batch, int code, int value) { batch.add(EV_KEY, code, value); }
     private void appendSync(Batch batch) { batch.add(EV_SYN, SYN_REPORT, 0); }
+
     private void writeBatch(Batch batch) throws Exception {
         if (batch.bin != null) {
             try {
                 fastOut.write(batch.bin.array(), 0, batch.bin.position());
                 fastOut.flush();
             } catch (java.io.IOException e) {
-                fastDisabled = true;   // next initialize() uses the sendevent fallback
+                fastDisabled = true;
+                fastAlive = false;
                 throw new IllegalStateException("直写触控失败，下次启动将回退到 sendevent：" + e.getMessage(), e);
             }
             return;
@@ -338,29 +321,30 @@ public final class RootTouchController implements AutoCloseable {
         shellIn.write(batch.text.toString().getBytes("UTF-8"));
         shellIn.flush();
     }
+
     private void write(String command) throws Exception {
         shellIn.write((command + "\n").getBytes("UTF-8"));
         shellIn.flush();
     }
 
+    /** Execute a command through the unified privileged shell; strip the exit= prefix. */
     private String run(String command) throws Exception {
-        Process p = new ProcessBuilder(suPath, "-c", command).redirectErrorStream(true).start();
-        StringBuilder b = new StringBuilder();
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-            String line; while ((line = r.readLine()) != null) b.append(line).append('\n');
-        }
-        int code = p.waitFor();
-        if (code != 0) throw new IllegalStateException("Root 命令失败：" + b);
-        return b.toString();
+        String out = shell.exec(command);
+        int nl = out.indexOf('\n');
+        String body = nl >= 0 ? out.substring(nl + 1) : "";
+        if (out.startsWith("exit=0")) return body;
+        throw new IllegalStateException("命令失败: " + command + " -> " + out);
     }
 
     @Override public synchronized void close() {
         releaseAll();
         if (shellIn != null) try { shellIn.write("exit\n".getBytes("UTF-8")); shellIn.flush(); } catch (Exception ignored) {}
         if (fastOut != null) try { fastOut.close(); } catch (Exception ignored) {}
-        if (fastProcess != null) fastProcess.destroy();
-        fastOut = null; fastProcess = null;
-        if (shell != null) shell.destroy();
-        shell = null; shellIn = null;
+        if (shellProcess != null) shellProcess.destroy();
+        fastOut = null;
+        fastAlive = false;
+        shellProcess = null;
+        shellIn = null;
+        shellUsable = false;
     }
 }

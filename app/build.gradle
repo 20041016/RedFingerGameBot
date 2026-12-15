@@ -18,8 +18,8 @@ android {
         applicationId 'com.redfinger.gamebot'
         minSdk 24
         targetSdk 33
-        versionCode 14
-        versionName '1.1.0'
+        versionCode 15
+        versionName '1.2.0'
         ndk {
             abiFilters 'arm64-v8a', 'armeabi-v7a'
         }
@@ -28,6 +28,16 @@ android {
             pip {
                 // 引擎仅使用 Python 标准库，不需要额外 pip 包。
             }
+        }
+    }
+
+    buildFeatures {
+        aidl true
+    }
+
+    sourceSets {
+        main {
+            aidl.srcDirs += ['src/main/aidl']
         }
     }
 }
@@ -41,4 +51,8 @@ dependencies {
     implementation 'com.sun.mail:android-activation:1.6.7'
     // Official OpenCV Android AAR from Maven Central (native arm64-v8a + armeabi-v7a).
     implementation 'org.opencv:opencv:4.10.0'
+    // Shizuku: shell/root command channel for devices without accessible root.
+    def shizuku_version = '13.1.5'
+    implementation "dev.rikka.shizuku:api:$shizuku_version"
+    implementation "dev.rikka.shizuku:provider:$shizuku_version"
 }
