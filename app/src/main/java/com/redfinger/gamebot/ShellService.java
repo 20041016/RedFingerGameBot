@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class ShellService extends IShellService.Stub {
     private static final String TAG = "RFG-ShellService";
     /** Kill a read stream if nobody drains its pipe for this long. */
-    private static final long STALL_TIMEOUT_NS = 3_000_000_000L;
+    private static final long STALL_TIMEOUT_NS = 1_500_000_000L;
     private final List<Process> processes = new ArrayList<>();
     private final SparseArray<Process> streams = new SparseArray<>();
     private final SparseArray<AtomicLong> lastWrites = new SparseArray<>();
@@ -133,7 +133,7 @@ public class ShellService extends IShellService.Stub {
             if (command.contains("screenrecord")) {
                 Thread watchdog = new Thread(() -> {
                     while (true) {
-                        try { Thread.sleep(1000); } catch (InterruptedException ignored) { return; }
+                        try { Thread.sleep(250); } catch (InterruptedException ignored) { return; }
                         synchronized (this) { if (streams.get(id) == null) return; }
                         if (System.nanoTime() - lastWrite.get() > STALL_TIMEOUT_NS) {
                             Log.w(TAG, "read stream " + id + " stalled; killing process: " + command);
