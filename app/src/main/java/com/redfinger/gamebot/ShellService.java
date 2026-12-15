@@ -12,6 +12,7 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Shizuku UserService implementation. This object is instantiated inside the
@@ -20,8 +21,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class ShellService extends IShellService.Stub {
     private static final String TAG = "RFG-ShellService";
+    /** Kill a read stream if nobody drains its pipe for this long. */
+    private static final long STALL_TIMEOUT_NS = 3_000_000_000L;
     private final List<Process> processes = new ArrayList<>();
     private final SparseArray<Process> streams = new SparseArray<>();
+    private final SparseArray<AtomicLong> lastWrites = new SparseArray<>();
     private final AtomicInteger nextStreamId = new AtomicInteger(1);
 
     @Override public String exec(String command) {
@@ -97,7 +101,11 @@ public class ShellService extends IShellService.Stub {
         try {
             final Process process = new ProcessBuilder("/system/bin/sh", "-c", command).start();
             final int id = nextStreamId.getAndIncrement();
-            synchronized (this) { streams.put(id, process); }
+            final AtomicLong lastWrite = new AtomicLong(System.nanoTime());
+            synchronized (this) {
+                streams.put(id, process);
+                lastWrites.put(id, lastWrite);
+            }
             ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
             final ParcelFileDescriptor readSide = pipe[0];
             final ParcelFileDescriptor writeSide = pipe[1];
@@ -107,7 +115,11 @@ public class ShellService extends IShellService.Stub {
                 byte[] buf = new byte[65536];
                 int n;
                 try {
-                    while ((n = src.read(buf)) >= 0) { dst.write(buf, 0, n); dst.flush(); }
+                    while ((n = src.read(buf)) >= 0) {
+                        dst.write(buf, 0, n);
+                        dst.flush();
+                        lastWrite.set(System.nanoTime());
+                    }
                 } catch (IOException ignored) {
                 } finally {
                     try { dst.close(); } catch (IOException ignored) {}
@@ -116,6 +128,22 @@ public class ShellService extends IShellService.Stub {
             }, "rfg-shell-read-pump-" + id);
             pump.setDaemon(true);
             pump.start();
+            // Only continuous producers need this. getevent is idle until a real touch.
+            if (command.contains("screenrecord")) {
+                Thread watchdog = new Thread(() -> {
+                    while (true) {
+                        try { Thread.sleep(1000); } catch (InterruptedException ignored) { return; }
+                        synchronized (this) { if (streams.get(id) == null) return; }
+                        if (System.nanoTime() - lastWrite.get() > STALL_TIMEOUT_NS) {
+                            Log.w(TAG, "read stream " + id + " stalled; killing process: " + command);
+                            stopStream(id);
+                            return;
+                        }
+                    }
+                }, "rfg-stream-watchdog-" + id);
+                watchdog.setDaemon(true);
+                watchdog.start();
+            }
             Bundle result = new Bundle();
             result.putParcelable("pfd", readSide);
             result.putInt("id", id);
@@ -144,6 +172,7 @@ public class ShellService extends IShellService.Stub {
         synchronized (this) {
             process = streams.get(id);
             streams.remove(id);
+            lastWrites.remove(id);
         }
         if (process != null) {
             process.destroy();
@@ -159,6 +188,7 @@ public class ShellService extends IShellService.Stub {
                 if (p != null) p.destroy();
             }
             streams.clear();
+            lastWrites.clear();
         }
         synchronized (processes) {
             for (Process p : processes) p.destroy();

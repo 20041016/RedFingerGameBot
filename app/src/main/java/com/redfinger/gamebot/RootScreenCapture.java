@@ -1,60 +1,98 @@
 package com.redfinger.gamebot;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.util.Log;
 
 import java.io.BufferedInputStream;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 
 /**
- * Persistent Root screen stream using AOSP screenrecord's raw-frames mode.
- * It emits tightly packed RGB888 frames to stdout (no PNG/JPEG/H.264 decode,
- * no per-frame command and no temporary files).
+ * Fast path: AOSP screenrecord raw-frames pipe.
+ * Fallback: repeated screencap -> Bitmap, used when this device's screenrecord
+ * produces no frames (which previously froze the whole screen).
  */
 final class RootScreenCapture implements AutoCloseable {
     private static final String TAG = "RFG-ScreenCapture";
-    // Keep the aspect ratio of the user's 3200x1440 landscape game surface (960x432 is exactly 3200x1440 / 3.333,
-    // both sides are multiples of 16). Only six pixels are read per frame, so a small stream is enough and cuts
-    // screenrecord's readback/convert work, pipe traffic and heat to about a third of the old 1600x720 stream.
     static final int STREAM_WIDTH = 960;
     static final int STREAM_HEIGHT = 432;
-    /** Factor from the original 3200x1440 sampling coordinates to stream pixels. */
     static final float STREAM_SCALE = STREAM_WIDTH / 3200f;
     private static final int BYTES_PER_PIXEL = 3;
     private static final long MAX_FRAME_BYTES = 16L * 1024L * 1024L;
+    private static final String FALLBACK_PNG = "/data/local/tmp/rfg_music_frame.png";
 
     private final PrivilegedShell shell;
     private InputStream rawStream;
     private BufferedInputStream stdout;
     private volatile String stderrTail = "";
-    private byte[] frameBuffer;          // reused for every frame: no 1+ MB allocation (and GC) per frame
+    private byte[] frameBuffer;
+    private int[] argbBuffer;
     private RawFrame frameHolder;
+    private boolean screencapFallback;
 
     RootScreenCapture(PrivilegedShell shell) { this.shell = shell; }
 
     synchronized RawFrame captureRaw() throws Exception {
+        ensureFrameBuffer();
+        if (screencapFallback) return captureViaScreencap();
         ensureStream();
-        int byteCount = Math.multiplyExact(Math.multiplyExact(STREAM_WIDTH, STREAM_HEIGHT), BYTES_PER_PIXEL);
+        try {
+            readFully(stdout, frameBuffer);
+            return frameHolder;
+        } catch (Exception rawError) {
+            Log.w(TAG, "raw frame stream failed, switching to screencap fallback: "
+                    + rawError.getMessage());
+            screencapFallback = true;
+            close();
+            return captureViaScreencap();
+        }
+    }
+
+    private void ensureFrameBuffer() {
+        long byteCount = (long) STREAM_WIDTH * STREAM_HEIGHT * BYTES_PER_PIXEL;
         if (byteCount > MAX_FRAME_BYTES) throw new IllegalStateException("原始视频帧尺寸超出安全限制");
-        if (frameBuffer == null || frameBuffer.length != byteCount) {
-            frameBuffer = new byte[byteCount];
+        if (frameBuffer == null || frameBuffer.length != (int) byteCount) {
+            frameBuffer = new byte[(int) byteCount];
+            argbBuffer = new int[STREAM_WIDTH * STREAM_HEIGHT];
             frameHolder = new RawFrame(STREAM_WIDTH, STREAM_HEIGHT, frameBuffer);
         }
-        readFully(stdout, frameBuffer);
-        return frameHolder;        // valid until the next captureRaw(); callers use it immediately
     }
 
     private void ensureStream() throws Exception {
-        if (stdout != null) return;  // stream already open and alive
-        // AOSP screenrecord supports raw-frames output to '-' (stdout). In this
-        // mode FrameOutput writes packed RGB888 pixels without a per-frame header.
+        if (stdout != null) return;
+        // Discard screenrecord stderr: an undrained stderr pipe can stall the process.
         String command = "exec screenrecord --output-format=raw-frames --size "
-                + STREAM_WIDTH + "x" + STREAM_HEIGHT + " --time-limit 0 -";
+                + STREAM_WIDTH + "x" + STREAM_HEIGHT + " --time-limit 0 - 2>/dev/null";
         rawStream = shell.openReadStream(command);
         if (rawStream == null)
             throw new IllegalStateException("无法启动 screenrecord 原始帧流");
         stdout = new BufferedInputStream(rawStream, 512 * 1024);
         Log.i(TAG, "Started persistent raw RGB screen stream: " + STREAM_WIDTH + "x" + STREAM_HEIGHT);
+    }
+
+    private synchronized RawFrame captureViaScreencap() throws Exception {
+        ensureFrameBuffer();
+        shell.execChecked("screencap -p " + FALLBACK_PNG + " && chmod 644 " + FALLBACK_PNG);
+        Bitmap source = BitmapFactory.decodeFile(FALLBACK_PNG);
+        if (source == null) throw new IllegalStateException("screencap 回退截图解码失败");
+        Bitmap scaled = source;
+        try {
+            if (source.getWidth() != STREAM_WIDTH || source.getHeight() != STREAM_HEIGHT) {
+                scaled = Bitmap.createScaledBitmap(source, STREAM_WIDTH, STREAM_HEIGHT, true);
+            }
+            scaled.getPixels(argbBuffer, 0, STREAM_WIDTH, 0, 0, STREAM_WIDTH, STREAM_HEIGHT);
+            for (int i = 0; i < argbBuffer.length; i++) {
+                int color = argbBuffer[i];
+                int out = i * 3;
+                frameBuffer[out] = (byte) ((color >> 16) & 0xFF);
+                frameBuffer[out + 1] = (byte) ((color >> 8) & 0xFF);
+                frameBuffer[out + 2] = (byte) (color & 0xFF);
+            }
+            return frameHolder;
+        } finally {
+            if (scaled != source) scaled.recycle();
+            source.recycle();
+        }
     }
 
     private void readFully(InputStream in, byte[] data) throws Exception {
