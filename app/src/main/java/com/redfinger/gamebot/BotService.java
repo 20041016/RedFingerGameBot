@@ -1272,7 +1272,7 @@ public class BotService extends Service {
         if (coordinateCapture != null) coordinateCapture.close();
         pendingCoordinateKey = xKey;
         updateStatus("等待触摸", "请在游戏画面点一下" + label + "，一次同时记录 X/Y");
-        coordinateCapture = new RootTouchCapture();
+        coordinateCapture = host.newTouchCapture();
         coordinateCapture.start(new RootTouchCapture.Callback() {
             @Override public void onCaptured(int rawX, int rawY, int minX, int maxX, int minY, int maxY) {
                 int portraitX = scaleRaw(rawX, minX, maxX, 1440);
@@ -1304,7 +1304,7 @@ public class BotService extends Service {
         if (coordinateCapture != null) coordinateCapture.close();
         pendingCoordinateKey = key;
         updateStatus("等待触摸", "请在游戏画面点一下，正在记录" + label);
-        coordinateCapture = new RootTouchCapture();
+        coordinateCapture = host.newTouchCapture();
         coordinateCapture.start(new RootTouchCapture.Callback() {
             @Override public void onCaptured(int rawX, int rawY, int minX, int maxX, int minY, int maxY) {
                 int portraitX = scaleRaw(rawX, minX, maxX, 1440);

@@ -326,22 +326,18 @@ public class RootHost {
 
     /** Debug-only single tap without building a full host (used by the adb test hook). */
     public static void tapWithRoot(Context context, int x, int y) {
+        PrivilegedShell ps = new PrivilegedShell(context);
         try {
-            String[] candidates = {"/data/.mci/su", "/system/xbin/su", "/system/bin/su", "su"};
-            String su = "su";
-            for (String candidate : candidates) {
-                if ("su".equals(candidate)) break;
-                File f = new File(candidate);
-                if (f.exists() && f.canExecute()) { su = candidate; break; }
-            }
-            Process process = new ProcessBuilder(su, "-c", "input tap " + x + " " + y)
-                    .redirectErrorStream(true).start();
-            byte[] output = readAll(process.getInputStream());
-            int code = process.waitFor();
-            Log.i(TAG, "调试点击 @(" + x + "," + y + ") su=" + su + " exit=" + code
-                    + " out=" + new String(output, "UTF-8").trim());
+            int preferred = PrivilegedShell.rootAvailable(context)
+                    ? PrivilegedShell.MODE_ROOT : PrivilegedShell.MODE_SHIZUKU;
+            ps.connect(preferred);
+            String out = ps.exec("input tap " + x + " " + y);
+            Log.i(TAG, "调试点击 @(" + x + "," + y + ") channel=" + ps.getMode()
+                    + " out=" + out.trim());
         } catch (Exception error) {
             Log.w(TAG, "调试点击失败", error);
+        } finally {
+            ps.close();
         }
     }
 
@@ -600,6 +596,9 @@ public class RootHost {
     }
 
     public int getShellMode() { return shell.getMode(); }
+
+    /** Coordinate recorder that reads getevent through the active privileged channel. */
+    public RootTouchCapture newTouchCapture() { return new RootTouchCapture(shell); }
 
     private String runRoot(String command) throws Exception {
         String result = shell.execChecked(command);

@@ -122,6 +122,34 @@ public class MainActivity extends Activity {
             }, "rfg-streamtest").start();
             return;
         }
+        if (intent.getBooleanExtra("debug_coord_test", false)) {
+            new Thread(() -> {
+                PrivilegedShell ps = new PrivilegedShell(this);
+                RootTouchCapture capture = null;
+                try {
+                    int preferred = PrivilegedShell.rootAvailable(this)
+                            ? PrivilegedShell.MODE_ROOT : PrivilegedShell.MODE_SHIZUKU;
+                    ps.connect(preferred);
+                    capture = new RootTouchCapture(ps);
+                    capture.start(new RootTouchCapture.Callback() {
+                        @Override public void onCaptured(int x, int y, int minX, int maxX, int minY, int maxY) {
+                            android.util.Log.i("RFG-CoordTest", "captured=" + x + "," + y
+                                    + " range=" + minX + ".." + maxX + "/" + minY + ".." + maxY);
+                        }
+                        @Override public void onError(String message) {
+                            android.util.Log.e("RFG-CoordTest", "error=" + message);
+                        }
+                    });
+                    Thread.sleep(12000);
+                } catch (Throwable t) {
+                    android.util.Log.e("RFG-CoordTest", "FAIL", t);
+                } finally {
+                    if (capture != null) capture.close();
+                    ps.close();
+                }
+            }, "rfg-coordtest").start();
+            return;
+        }
         if (intent.hasExtra("debug_tap_x") && intent.hasExtra("debug_tap_y")) {
             final int x = intent.getIntExtra("debug_tap_x", 0);
             final int y = intent.getIntExtra("debug_tap_y", 0);
