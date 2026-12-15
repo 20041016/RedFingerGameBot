@@ -122,6 +122,31 @@ public class MainActivity extends Activity {
             }, "rfg-streamtest").start();
             return;
         }
+        if (intent.getBooleanExtra("debug_gesture_test", false)) {
+            new Thread(() -> {
+                PrivilegedShell ps = new PrivilegedShell(this);
+                try {
+                    int preferred = PrivilegedShell.rootAvailable(this)
+                            ? PrivilegedShell.MODE_ROOT : PrivilegedShell.MODE_SHIZUKU;
+                    ps.connect(preferred);
+                    String component = "com.redfinger.gamebot/.VerificationAccessibilityService";
+                    String script = "component=" + component + "; current=$(settings get secure enabled_accessibility_services 2>/dev/null); case \":$current:\" in *\":$component:\"*) ;; *) if [ -n \"$current\" ] && [ \"$current\" != \"null\" ]; then current=\"$current:$component\"; else current=\"$component\"; fi; settings put secure enabled_accessibility_services \"$current\";; esac; settings put secure accessibility_enabled 1";
+                    ps.exec(script);
+                    for (int i = 0; i < 24 && !VerificationAccessibilityService.isConnected(); i++) {
+                        Thread.sleep(250);
+                    }
+                    boolean ok = VerificationAccessibilityService.dispatchMultiTouch(
+                            new float[]{230f, 230f}, new float[]{1200f, 2000f}, 1440, 3200, 80);
+                    android.util.Log.i("RFG-GestureTest", "connected="
+                            + VerificationAccessibilityService.isConnected() + " dispatch=" + ok);
+                } catch (Throwable t) {
+                    android.util.Log.e("RFG-GestureTest", "FAIL", t);
+                } finally {
+                    ps.close();
+                }
+            }, "rfg-gesturetest").start();
+            return;
+        }
         if (intent.getBooleanExtra("debug_coord_test", false)) {
             new Thread(() -> {
                 PrivilegedShell ps = new PrivilegedShell(this);

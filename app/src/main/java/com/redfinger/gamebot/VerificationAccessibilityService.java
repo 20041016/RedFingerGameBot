@@ -1,8 +1,14 @@
 package com.redfinger.gamebot;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
+import android.graphics.Path;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.DisplayMetrics;
+import android.view.Display;
+import android.view.Surface;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.util.Log;
 import java.util.concurrent.CountDownLatch;
@@ -84,6 +90,85 @@ public class VerificationAccessibilityService extends AccessibilityService {
             Thread.currentThread().interrupt();
             return false;
         }
+    }
+
+    public static boolean isConnected() {
+        return instance != null;
+    }
+
+    /**
+     * ADB-only Shizuku cannot write /dev/input/eventX (SELinux input_device).
+     * Fall back to Accessibility multipoint gestures, which need no root and
+     * support several simultaneous strokes in one gesture.
+     *
+     * Coordinates are the app's logical portrait touch space (1440x3200);
+     * map them to the current display rotation.
+     */
+    public static boolean dispatchMultiTouch(float[] logicalXs, float[] logicalYs,
+                                             int logicalWidth, int logicalHeight,
+                                             long durationMs) {
+        final VerificationAccessibilityService svc = instance;
+        if (svc == null || logicalXs == null || logicalYs == null
+                || logicalXs.length == 0 || logicalXs.length != logicalYs.length) return false;
+        final int count = logicalXs.length;
+        final float[] xs = logicalXs.clone();
+        final float[] ys = logicalYs.clone();
+        final AtomicBoolean dispatched = new AtomicBoolean(false);
+        CountDownLatch latch = new CountDownLatch(1);
+        svc.main.post(() -> {
+            try {
+                WindowManager wm = (WindowManager) svc.getSystemService(WINDOW_SERVICE);
+                Display display = wm == null ? null : wm.getDefaultDisplay();
+                DisplayMetrics dm = new DisplayMetrics();
+                if (display != null) display.getRealMetrics(dm);
+                else dm = svc.getResources().getDisplayMetrics();
+                int rotation = display == null ? Surface.ROTATION_0 : display.getRotation();
+                boolean landscape = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270;
+                int longSide = Math.max(dm.widthPixels, dm.heightPixels);
+                int shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+                int sw = landscape ? longSide : shortSide;
+                int sh = landscape ? shortSide : longSide;
+                if (sw <= 0 || sh <= 0) sw = 1440; sh = 3200;
+                GestureDescription.Builder builder = new GestureDescription.Builder();
+                int added = 0;
+                for (int i = 0; i < count; i++) {
+                    float lx = Math.max(0f, Math.min(logicalWidth - 1f, xs[i]));
+                    float ly = Math.max(0f, Math.min(logicalHeight - 1f, ys[i]));
+                    float sx, sy;
+                    if (rotation == Surface.ROTATION_90) {
+                        sx = ly / logicalHeight * sw;
+                        sy = (logicalWidth - lx) / logicalWidth * sh;
+                    } else if (rotation == Surface.ROTATION_270) {
+                        sx = (logicalHeight - ly) / logicalHeight * sw;
+                        sy = lx / logicalWidth * sh;
+                    } else {
+                        sx = lx / logicalWidth * sw;
+                        sy = ly / logicalHeight * sh;
+                    }
+                    sx = Math.max(0f, Math.min(sw - 1f, sx));
+                    sy = Math.max(0f, Math.min(sh - 1f, sy));
+                    Path path = new Path();
+                    path.moveTo(sx, sy);
+                    path.lineTo(sx + 1f, sy);
+                    builder.addStroke(new GestureDescription.StrokeDescription(
+                            path, 0, Math.max(1L, durationMs)));
+                    added++;
+                }
+                if (added > 0) {
+                    boolean ok = svc.dispatchGesture(builder.build(), null, null);
+                    dispatched.set(ok);
+                    Log.i(TAG, "dispatchMultiTouch strokes=" + added
+                            + " max=" + GestureDescription.getMaxStrokeCount() + " ok=" + ok);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "无障碍多点手势发送失败", t);
+            } finally {
+                latch.countDown();
+            }
+        });
+        try { latch.await(400, TimeUnit.MILLISECONDS); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        return dispatched.get();
     }
 
     private static void collectVisible(AccessibilityNodeInfo node, StringBuilder out, int depth) {

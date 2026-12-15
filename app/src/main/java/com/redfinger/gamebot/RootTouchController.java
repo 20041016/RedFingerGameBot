@@ -49,6 +49,10 @@ public final class RootTouchController implements AutoCloseable {
     private boolean fastAlive;
     private int eventSize = 24;
     private int writeLogCount;
+    private boolean gestureMode;
+    private long lastGestureAt;
+    private static final long GESTURE_DURATION_MS = 70;
+    private static final long GESTURE_INTERVAL_MS = 80;
     private static volatile boolean fastDisabled;
 
     public RootTouchController(PrivilegedShell shell, int logicalWidth, int logicalHeight) {
@@ -77,6 +81,9 @@ public final class RootTouchController implements AutoCloseable {
         }
         shellUsable = true;
         String mode = startFastWriter();
+        if (!mode.startsWith("直写") && shell.getMode() == PrivilegedShell.MODE_SHIZUKU) {
+            if (enableGestureMode()) mode = "无障碍多点触控(ADB模式)";
+        }
         return eventPath + " X[" + minX + "," + maxX + "] Y[" + minY + "," + maxY + "] slots=" + (maxSlot + 1)
                 + " 模式=" + mode;
     }
@@ -84,12 +91,14 @@ public final class RootTouchController implements AutoCloseable {
     /** Open the direct binary writer and self-test it with a harmless all-zero SYN event. */
     private String startFastWriter() {
         if (fastDisabled) return "sendevent(直写曾失败，已回退)";
-        // Pre-check: in shell mode the event node must be writable (many devices
-        // ship it as root:input 0660, which shell cannot open).
+        // Probe with a real sendevent: on ADB-only Shizuku the node may look
+        // writable by mode bits but SELinux still denies opening input_device.
         try {
-            String writable = run("[ -w " + eventPath + " ] && echo YES || echo NO").trim();
-            if (!writable.contains("YES")) return "sendevent(设备节点 shell 不可写)";
-        } catch (Exception ignored) { /* ROOT always writable; continue to self-test */ }
+            String probe = shell.exec("sendevent " + eventPath + " 0 0 0");
+            if (!probe.startsWith("exit=0")) return "sendevent(设备节点不可写)";
+        } catch (Exception e) {
+            return "sendevent(设备节点不可写)";
+        }
         boolean first64 = false;
         try { first64 = run("getprop ro.product.cpu.abilist64").trim().length() > 0; }
         catch (Exception ignored) {}
@@ -111,6 +120,40 @@ public final class RootTouchController implements AutoCloseable {
             }
         }
         return "sendevent(直写不可用)";
+    }
+
+    /**
+     * ADB-only fallback: enable our AccessibilityService via Shizuku shell and
+     * use multipoint gestures. No root and no /dev/input write permission needed.
+     */
+    private boolean enableGestureMode() {
+        try {
+            String component = "com.redfinger.gamebot/.VerificationAccessibilityService";
+            String script = "component=" + component + "; " +
+                    "current=$(settings get secure enabled_accessibility_services 2>/dev/null); " +
+                    "case \":$current:\" in *\":$component:\"*) ;; " +
+                    "*) if [ -n \"$current\" ] && [ \"$current\" != \"null\" ]; then current=\"$current:$component\"; else current=\"$component\"; fi; " +
+                    "settings put secure enabled_accessibility_services \"$current\" || exit 21;; esac; " +
+                    "settings put secure accessibility_enabled 1";
+            String result = shell.exec(script);
+            if (!result.startsWith("exit=0")) {
+                Log.w(TAG, "启用无障碍手势失败：" + result);
+                return false;
+            }
+            for (int i = 0; i < 24; i++) {
+                if (VerificationAccessibilityService.isConnected()) {
+                    gestureMode = true;
+                    Log.i(TAG, "ADB 模式：改用无障碍多点手势");
+                    return true;
+                }
+                Thread.sleep(250);
+            }
+            Log.w(TAG, "已写入无障碍服务，但服务未在 6 秒内连接");
+            return false;
+        } catch (Exception e) {
+            Log.w(TAG, "启用无障碍多点手势异常", e);
+            return false;
+        }
     }
 
     /** One SYN-terminated group of events, encoded for whichever writer is active. */
@@ -214,6 +257,7 @@ public final class RootTouchController implements AutoCloseable {
             if (states[i] != 0 && states[i] != 1)
                 throw new IllegalArgumentException("触点状态必须为 0 或 1");
         }
+        if (gestureMode) return dispatchGestureTouches(states, xs, ys);
 
         long started = android.os.SystemClock.elapsedRealtimeNanos();
         int before = activeCount();
@@ -262,6 +306,33 @@ public final class RootTouchController implements AutoCloseable {
         return (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1_000_000L;
     }
 
+    private long dispatchGestureTouches(int[] states, int[] xs, int[] ys) {
+        long started = android.os.SystemClock.elapsedRealtimeNanos();
+        long now = android.os.SystemClock.elapsedRealtime();
+        int count = 0;
+        for (int state : states) if (state == 1) count++;
+        if (count > 0 && now - lastGestureAt >= GESTURE_INTERVAL_MS) {
+            float[] activeXs = new float[count];
+            float[] activeYs = new float[count];
+            int at = 0;
+            for (int i = 0; i < states.length; i++) {
+                if (states[i] != 1) continue;
+                activeXs[at] = xs[i];
+                activeYs[at] = ys[i];
+                at++;
+            }
+            if (VerificationAccessibilityService.dispatchMultiTouch(
+                    activeXs, activeYs, logicalWidth, logicalHeight, GESTURE_DURATION_MS)) {
+                lastGestureAt = now;
+                if (writeLogCount < 8) {
+                    writeLogCount++;
+                    Log.i(TAG, "gestureBatch #" + writeLogCount + " fingers=" + count);
+                }
+            }
+        }
+        return (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1_000_000L;
+    }
+
     public synchronized void releaseAll() {
         if (shellIn == null) return;
         boolean hadTouches = activeCount() > 0;
@@ -297,6 +368,9 @@ public final class RootTouchController implements AutoCloseable {
     }
 
     private void ensureReady(int pointerId) {
+        if (pointerId < 0 || pointerId > maxSlot || pointerId >= trackingIds.length)
+            throw new IllegalArgumentException("触点 ID 超出设备支持范围：" + pointerId);
+        if (gestureMode) return;
         if (!shellUsable || shellIn == null) throw new IllegalStateException("多点触控会话未初始化或已退出");
         if (fastOut != null && !fastAlive) {
             fastDisabled = true;
