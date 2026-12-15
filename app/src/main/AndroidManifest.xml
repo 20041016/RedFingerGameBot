@@ -35,7 +35,7 @@
             android:name=".VerificationAccessibilityService"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
             android:exported="true"
-            android:label="RedFinger 验证页面识别">
+            android:label="小埋 · 自动手势与验证">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
