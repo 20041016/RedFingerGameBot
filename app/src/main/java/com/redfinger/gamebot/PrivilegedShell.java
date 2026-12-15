@@ -3,12 +3,16 @@ package com.redfinger.gamebot;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.ServiceConnection;
+import android.os.Bundle;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 import android.util.Log;
 
 import java.io.File;
+import java.io.FilterInputStream;
+import java.io.FilterOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.concurrent.CountDownLatch;
@@ -33,6 +37,8 @@ public final class PrivilegedShell {
 
     public static final int MODE_ROOT = 1;
     public static final int MODE_SHIZUKU = 2;
+    /** Bump when the AIDL interface changes so a stale service is not reused. */
+    private static final int SERVICE_VERSION = 2;
 
     private final Context appContext;
     private final String suPath;
@@ -126,7 +132,7 @@ public final class PrivilegedShell {
         Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(cn)
                 .daemon(false)
                 .processNameSuffix("shell")
-                .version(1);
+                .version(SERVICE_VERSION);
         connection = new ServiceConnection() {
             @Override public void onServiceConnected(ComponentName name, IBinder service) {
                 shellService = IShellService.Stub.asInterface(service);
@@ -190,9 +196,13 @@ public final class PrivilegedShell {
             return p.getOutputStream();
         }
         if (mode == MODE_SHIZUKU && shellService != null) {
-            ParcelFileDescriptor pfd = shellService.openWriteStream(command);
-            if (pfd == null) throw new IllegalStateException("无法打开 shell 写入流");
-            return new android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd);
+            Bundle bundle = shellService.openWriteStreamTracked(command);
+            if (bundle == null) throw new IllegalStateException("无法打开 shell 写入流");
+            ParcelFileDescriptor pfd = bundle.getParcelable("pfd");
+            if (pfd == null) throw new IllegalStateException("无法打开 shell 写入流（无管道）");
+            return new TrackedOutputStream(
+                    new android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd),
+                    bundle.getInt("id"));
         }
         throw new IllegalStateException("特权通道未连接");
     }
@@ -204,11 +214,42 @@ public final class PrivilegedShell {
             return p.getInputStream();
         }
         if (mode == MODE_SHIZUKU && shellService != null) {
-            ParcelFileDescriptor pfd = shellService.openReadStream(command);
-            if (pfd == null) throw new IllegalStateException("无法打开 shell 读取流");
-            return new android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd);
+            Bundle bundle = shellService.openReadStreamTracked(command);
+            if (bundle == null) throw new IllegalStateException("无法打开 shell 读取流");
+            ParcelFileDescriptor pfd = bundle.getParcelable("pfd");
+            if (pfd == null) throw new IllegalStateException("无法打开 shell 读取流（无管道）");
+            return new TrackedInputStream(
+                    new android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd),
+                    bundle.getInt("id"));
         }
         throw new IllegalStateException("特权通道未连接");
+    }
+
+    /**
+     * Closing the pipe is not enough in Shizuku mode: screenrecord would stay
+     * blocked writing to a pipe nobody reads and freeze the whole screen.
+     * These wrappers also tell the UserService to destroy the owner process.
+     */
+    private final class TrackedInputStream extends FilterInputStream {
+        private final int streamId;
+        TrackedInputStream(InputStream in, int streamId) { super(in); this.streamId = streamId; }
+        @Override public void close() throws IOException {
+            try { super.close(); } finally { stopStreamQuietly(streamId); }
+        }
+    }
+
+    private final class TrackedOutputStream extends FilterOutputStream {
+        private final int streamId;
+        TrackedOutputStream(OutputStream out, int streamId) { super(out); this.streamId = streamId; }
+        @Override public void close() throws IOException {
+            try { super.close(); } finally { stopStreamQuietly(streamId); }
+        }
+    }
+
+    private void stopStreamQuietly(int id) {
+        if (shellService == null) return;
+        try { shellService.stopStream(id); }
+        catch (RemoteException ignored) {}
     }
 
     public void close() {
@@ -218,7 +259,7 @@ public final class PrivilegedShell {
         try {
             if (connection != null) Shizuku.unbindUserService(
                     new Shizuku.UserServiceArgs(new ComponentName(appContext, ShellService.class))
-                            .processNameSuffix("shell").version(1),
+                            .processNameSuffix("shell").version(SERVICE_VERSION),
                     connection, true);
         } catch (Throwable ignored) {}
         shellService = null;

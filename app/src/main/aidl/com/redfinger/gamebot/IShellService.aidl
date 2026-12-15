@@ -1,5 +1,6 @@
 package com.redfinger.gamebot;
 
+import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 
 /**
@@ -27,6 +28,15 @@ interface IShellService {
      * screenrecord raw-frames. The app reads packed RGB frames directly.
      */
     ParcelFileDescriptor openReadStream(String command);
+
+    /**
+     * Tracked variants return both the pipe and an id. The app MUST call
+     * stopStream(id) when closing the stream, otherwise screenrecord keeps
+     * writing into a pipe nobody reads and stalls the whole screen.
+     */
+    Bundle openWriteStreamTracked(String command);
+    Bundle openReadStreamTracked(String command);
+    void stopStream(int id);
 
     /** Stop all processes started through this service. */
     void stopAll();

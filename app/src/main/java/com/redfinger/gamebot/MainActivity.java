@@ -99,6 +99,29 @@ public class MainActivity extends Activity {
             }, "rfg-touchtest").start();
             return;
         }
+        if (intent.getBooleanExtra("debug_stream_test", false)) {
+            // Verify that closing a raw screen stream also kills screenrecord.
+            new Thread(() -> {
+                PrivilegedShell ps = new PrivilegedShell(this);
+                RootScreenCapture capture = null;
+                try {
+                    ps.connect(PrivilegedShell.MODE_SHIZUKU);
+                    capture = new RootScreenCapture(ps);
+                    capture.captureRaw();
+                    android.util.Log.i("RFG-StreamTest", "beforeClose=" + ps.exec("pidof screenrecord"));
+                    capture.close();
+                    capture = null;
+                    Thread.sleep(800);
+                    android.util.Log.i("RFG-StreamTest", "afterClose=" + ps.exec("pidof screenrecord"));
+                } catch (Throwable t) {
+                    android.util.Log.e("RFG-StreamTest", "FAIL", t);
+                } finally {
+                    if (capture != null) capture.close();
+                    ps.close();
+                }
+            }, "rfg-streamtest").start();
+            return;
+        }
         if (intent.hasExtra("debug_tap_x") && intent.hasExtra("debug_tap_y")) {
             final int x = intent.getIntExtra("debug_tap_x", 0);
             final int y = intent.getIntExtra("debug_tap_y", 0);

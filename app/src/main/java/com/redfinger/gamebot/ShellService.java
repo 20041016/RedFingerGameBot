@@ -1,7 +1,9 @@
 package com.redfinger.gamebot;
 
+import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
+import android.util.SparseArray;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -9,6 +11,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Shizuku UserService implementation. This object is instantiated inside the
@@ -18,6 +21,8 @@ import java.util.List;
 public class ShellService extends IShellService.Stub {
     private static final String TAG = "RFG-ShellService";
     private final List<Process> processes = new ArrayList<>();
+    private final SparseArray<Process> streams = new SparseArray<>();
+    private final AtomicInteger nextStreamId = new AtomicInteger(1);
 
     @Override public String exec(String command) {
         Process process = null;
@@ -47,45 +52,14 @@ public class ShellService extends IShellService.Stub {
     }
 
     /**
-     * Start a long-running command and pipe its stdout to the app via a ParcelFileDescriptor.
-     * A pump thread copies the process stdout into the pipe's write end.
+     * Start a long-running command and return a tracked pipe to its stdin.
+     * The app must call stopStream(id) when it closes the returned pipe.
      */
-    @Override public ParcelFileDescriptor openReadStream(String command) {
+    @Override public Bundle openWriteStreamTracked(String command) {
         try {
             final Process process = new ProcessBuilder("/system/bin/sh", "-c", command).start();
-            synchronized (processes) { processes.add(process); }
-            ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
-            final ParcelFileDescriptor readSide = pipe[0];
-            final ParcelFileDescriptor writeSide = pipe[1];
-            final InputStream src = process.getInputStream();
-            final OutputStream dst = new ParcelFileDescriptor.AutoCloseOutputStream(writeSide);
-            Thread pump = new Thread(() -> {
-                byte[] buf = new byte[65536];
-                int n;
-                try {
-                    while ((n = src.read(buf)) >= 0) { dst.write(buf, 0, n); dst.flush(); }
-                } catch (IOException ignored) {
-                } finally {
-                    try { dst.close(); } catch (IOException ignored) {}
-                }
-            }, "rfg-shell-read-pump");
-            pump.setDaemon(true);
-            pump.start();
-            return readSide;
-        } catch (Throwable t) {
-            Log.e(TAG, "openReadStream failed", t);
-            return null;
-        }
-    }
-
-    /**
-     * Start a long-running command and pipe app-written data into its stdin.
-     * A pump thread copies from the pipe's read end into the process stdin.
-     */
-    @Override public ParcelFileDescriptor openWriteStream(String command) {
-        try {
-            final Process process = new ProcessBuilder("/system/bin/sh", "-c", command).start();
-            synchronized (processes) { processes.add(process); }
+            final int id = nextStreamId.getAndIncrement();
+            synchronized (this) { streams.put(id, process); }
             ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
             final ParcelFileDescriptor writeSide = pipe[1];
             final ParcelFileDescriptor readSide = pipe[0];
@@ -99,18 +73,93 @@ public class ShellService extends IShellService.Stub {
                 } catch (IOException ignored) {
                 } finally {
                     try { dst.close(); } catch (IOException ignored) {}
+                    stopStream(id);
                 }
-            }, "rfg-shell-write-pump");
+            }, "rfg-shell-write-pump-" + id);
             pump.setDaemon(true);
             pump.start();
-            return writeSide;
+            Bundle result = new Bundle();
+            result.putParcelable("pfd", writeSide);
+            result.putInt("id", id);
+            return result;
         } catch (Throwable t) {
-            Log.e(TAG, "openWriteStream failed", t);
+            Log.e(TAG, "openWriteStreamTracked failed", t);
             return null;
         }
     }
 
+    /**
+     * Start a long-running command and return a tracked pipe to its stdout.
+     * This is critical for screenrecord: closing the pipe without killing the
+     * process leaves screenrecord blocked in pipe_write and freezes the screen.
+     */
+    @Override public Bundle openReadStreamTracked(String command) {
+        try {
+            final Process process = new ProcessBuilder("/system/bin/sh", "-c", command).start();
+            final int id = nextStreamId.getAndIncrement();
+            synchronized (this) { streams.put(id, process); }
+            ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+            final ParcelFileDescriptor readSide = pipe[0];
+            final ParcelFileDescriptor writeSide = pipe[1];
+            final InputStream src = process.getInputStream();
+            final OutputStream dst = new ParcelFileDescriptor.AutoCloseOutputStream(writeSide);
+            Thread pump = new Thread(() -> {
+                byte[] buf = new byte[65536];
+                int n;
+                try {
+                    while ((n = src.read(buf)) >= 0) { dst.write(buf, 0, n); dst.flush(); }
+                } catch (IOException ignored) {
+                } finally {
+                    try { dst.close(); } catch (IOException ignored) {}
+                    stopStream(id);
+                }
+            }, "rfg-shell-read-pump-" + id);
+            pump.setDaemon(true);
+            pump.start();
+            Bundle result = new Bundle();
+            result.putParcelable("pfd", readSide);
+            result.putInt("id", id);
+            return result;
+        } catch (Throwable t) {
+            Log.e(TAG, "openReadStreamTracked failed", t);
+            return null;
+        }
+    }
+
+    /** Legacy methods kept for old callers; prefer the tracked variants. */
+    @Override public ParcelFileDescriptor openReadStream(String command) {
+        Bundle bundle = openReadStreamTracked(command);
+        return bundle == null ? null : bundle.getParcelable("pfd");
+    }
+
+    /** Legacy methods kept for old callers; prefer the tracked variants. */
+    @Override public ParcelFileDescriptor openWriteStream(String command) {
+        Bundle bundle = openWriteStreamTracked(command);
+        return bundle == null ? null : bundle.getParcelable("pfd");
+    }
+
+    /** Kill the process belonging to one stream instead of all streams. */
+    @Override public void stopStream(int id) {
+        Process process;
+        synchronized (this) {
+            process = streams.get(id);
+            streams.remove(id);
+        }
+        if (process != null) {
+            process.destroy();
+            synchronized (processes) { processes.remove(process); }
+            Log.i(TAG, "stopStream(" + id + ") destroyed process");
+        }
+    }
+
     @Override public void stopAll() {
+        synchronized (this) {
+            for (int i = 0; i < streams.size(); i++) {
+                Process p = streams.valueAt(i);
+                if (p != null) p.destroy();
+            }
+            streams.clear();
+        }
         synchronized (processes) {
             for (Process p : processes) p.destroy();
             processes.clear();
