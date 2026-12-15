@@ -6,6 +6,7 @@ import android.util.Log;
 import android.util.SparseArray;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -164,6 +165,19 @@ public class ShellService extends IShellService.Stub {
     @Override public ParcelFileDescriptor openWriteStream(String command) {
         Bundle bundle = openWriteStreamTracked(command);
         return bundle == null ? null : bundle.getParcelable("pfd");
+    }
+
+    /**
+     * Open /dev/input/eventX directly in this privileged process. Returns null
+     * when SELinux/DAC rejects it so the caller can try its sendevent fallback.
+     */
+    @Override public ParcelFileDescriptor openWriteDevice(String path) {
+        try {
+            return ParcelFileDescriptor.open(new File(path), ParcelFileDescriptor.MODE_WRITE_ONLY);
+        } catch (Throwable t) {
+            Log.e(TAG, "openWriteDevice failed: " + path, t);
+            return null;
+        }
     }
 
     /** Kill the process belonging to one stream instead of all streams. */

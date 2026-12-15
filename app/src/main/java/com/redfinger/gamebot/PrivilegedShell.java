@@ -38,7 +38,7 @@ public final class PrivilegedShell {
     public static final int MODE_ROOT = 1;
     public static final int MODE_SHIZUKU = 2;
     /** Bump when the AIDL interface changes so a stale service is not reused. */
-    private static final int SERVICE_VERSION = 2;
+    private static final int SERVICE_VERSION = 3;
 
     private final Context appContext;
     private final String suPath;
@@ -203,6 +203,24 @@ public final class PrivilegedShell {
             return new TrackedOutputStream(
                     new android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd),
                     bundle.getInt("id"));
+        }
+        throw new IllegalStateException("特权通道未连接");
+    }
+
+    /**
+     * Open an input device node for direct binary writes. In Shizuku mode the
+     * node is opened inside the UserService process, so failures are reported
+     * immediately instead of silently vanishing behind a `cat` pipe.
+     */
+    public OutputStream openEventWriter(String path) throws Exception {
+        if (mode == MODE_ROOT) {
+            return openWriteStream("exec cat > " + path);
+        }
+        if (mode == MODE_SHIZUKU && shellService != null) {
+            ParcelFileDescriptor pfd = shellService.openWriteDevice(path);
+            if (pfd == null) throw new IllegalStateException(
+                    "Shizuku 进程无权打开触摸设备：" + path);
+            return new android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd);
         }
         throw new IllegalStateException("特权通道未连接");
     }

@@ -48,6 +48,7 @@ public final class RootTouchController implements AutoCloseable {
     private OutputStream fastOut;
     private boolean fastAlive;
     private int eventSize = 24;
+    private int writeLogCount;
     private static volatile boolean fastDisabled;
 
     public RootTouchController(PrivilegedShell shell, int logicalWidth, int logicalHeight) {
@@ -96,11 +97,14 @@ public final class RootTouchController implements AutoCloseable {
         for (int size : sizes) {
             try {
                 OutputStream out = shell.openWriteStream("exec cat > " + eventPath);
+                if (out == null) throw new IllegalStateException("无法打开触摸写入流");
                 out.write(new byte[size]);          // zero struct == EV_SYN / SYN_REPORT / 0
                 out.flush();
                 fastOut = out;
                 fastAlive = true;
                 eventSize = size;
+                Log.i(TAG, "Direct event writer ready: " + eventPath + " size=" + size
+                        + " mode=" + shell.getMode());
                 return "直写" + size + "B";
             } catch (Exception e) {
                 Log.w(TAG, "直写触控自检失败(size=" + size + ")", e);
@@ -309,8 +313,14 @@ public final class RootTouchController implements AutoCloseable {
     private void writeBatch(Batch batch) throws Exception {
         if (batch.bin != null) {
             try {
-                fastOut.write(batch.bin.array(), 0, batch.bin.position());
+                int bytes = batch.bin.position();
+                fastOut.write(batch.bin.array(), 0, bytes);
                 fastOut.flush();
+                if (writeLogCount < 5) {
+                    writeLogCount++;
+                    Log.i(TAG, "writeBatch #" + writeLogCount + " bytes=" + bytes
+                            + " eventSize=" + eventSize + " path=" + eventPath);
+                }
             } catch (java.io.IOException e) {
                 fastDisabled = true;
                 fastAlive = false;

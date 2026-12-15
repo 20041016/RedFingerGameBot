@@ -38,6 +38,12 @@ interface IShellService {
     Bundle openReadStreamTracked(String command);
     void stopStream(int id);
 
+    /**
+     * Open an input device node for binary writes directly in the privileged
+     * UserService process. Avoids spawning `cat` and surfaces SELinux errors.
+     */
+    ParcelFileDescriptor openWriteDevice(String path);
+
     /** Stop all processes started through this service. */
     void stopAll();
 }
